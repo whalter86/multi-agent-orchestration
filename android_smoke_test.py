@@ -3,6 +3,7 @@ import argparse
 import base64
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -231,6 +232,41 @@ class ProductError(SmokeError):
         super().__init__(message, CLASS_PRODUCT, EXIT_FAIL)
 
 
+def is_uiautomator2_infra_flake(message: str) -> bool:
+    lowered = (message or "").lower()
+    markers = [
+        "instrumentation process is not running",
+        "instrumentation process cannot be initialized",
+        "cannot be proxied to uiautomator2 server",
+        "socket hang up",
+        "uiautomator2",
+    ]
+    return any(marker in lowered for marker in markers)
+
+
+def adb(*args: str, check: bool = True):
+    sdk_root = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/home/whalter86/Android"
+    adb_bin = Path(sdk_root) / "platform-tools" / "adb"
+    cmd = [str(adb_bin if adb_bin.exists() else "adb"), "-s", DEVICE, *args]
+    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+
+def recover_uiautomator2_stack(reason: str):
+    record_step("uiautomator2_recovery_start", reason=reason)
+    commands = [
+        ("shell", "am", "force-stop", "io.appium.uiautomator2.server"),
+        ("shell", "am", "force-stop", "io.appium.uiautomator2.server.test"),
+        ("shell", "am", "force-stop", APP_ID),
+    ]
+    for command in commands:
+        try:
+            adb(*command, check=False)
+        except Exception as exc:
+            record_step("uiautomator2_recovery_command_failed", command=" ".join(command), error=str(exc))
+    time.sleep(2)
+    record_step("uiautomator2_recovery_done", reason=reason)
+
+
 def ensure_report_dir():
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -349,6 +385,32 @@ def create_session():
     if not SESSION_ID:
         raise SetupError(f"Appium did not return a session id: {json.dumps(result)}")
     return SESSION_ID
+
+
+def bootstrap_session(max_attempts: int = 3):
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        record_step("session_bootstrap_attempt", attempt=attempt, max_attempts=max_attempts)
+        try:
+            create_session()
+            activate_app()
+            package_name = current_package()
+            if package_name != APP_ID:
+                raise SetupError(f"Unexpected current package after activate_app: {package_name}")
+            xml = source()
+            return package_name, xml, attempt
+        except SetupError as exc:
+            last_error = exc
+            message = str(exc)
+            if attempt >= max_attempts or not is_uiautomator2_infra_flake(message):
+                raise
+            record_step("session_bootstrap_retry", attempt=attempt, error=message)
+            delete_session()
+            recover_uiautomator2_stack(message)
+
+    if last_error:
+        raise last_error
+    raise SetupError("Failed to bootstrap Appium session")
 
 
 def delete_session():
@@ -591,12 +653,8 @@ def preflight():
         raise SetupError("; ".join(problems))
 
     record_step("preflight_session_start")
-    create_session()
-    activate_app()
-    package_name = current_package()
-    if package_name != APP_ID:
-        raise SetupError(f"Unexpected current package after activate_app: {package_name}")
     try:
+        package_name, _, bootstrap_attempt = bootstrap_session()
         screen_name, xml = wait_for_any_screen([
             ("landing", ["SPIKE", "Ready to spike?", "Login"]),
             ("login", ["Username or Email", "Password", "Sign In"]),
@@ -606,7 +664,7 @@ def preflight():
         raise SetupError(str(exc)) from exc
     save_source("00-preflight-screen", xml)
     screenshot("00-preflight-screen")
-    record_step("preflight_session_ok", package_name=package_name, screen=screen_name)
+    record_step("preflight_session_ok", package_name=package_name, screen=screen_name, bootstrap_attempt=bootstrap_attempt)
 
 
 def detect_initial_screen():
@@ -814,9 +872,9 @@ def run_smoke(target_flow: str):
 
     print(f"[{1+session_offset}/6] create session", flush=True)
     record_step("create_session_start")
-    create_session()
-    activate_app()
+    package_name, _, bootstrap_attempt = bootstrap_session()
     record_step("create_session_done")
+    record_step("session_bootstrap_ready", package_name=package_name, bootstrap_attempt=bootstrap_attempt)
 
     print(f"[{2+session_offset}/6] detect current screen", flush=True)
     current_screen, current_xml = detect_initial_screen()
