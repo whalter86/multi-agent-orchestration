@@ -161,10 +161,16 @@ run_with_timeout() {
 
 android_device_shell_is_responsive() {
   local adb_bin="$1"
+  local require_app_package="${2:-0}"
   local output=""
 
   output="$(run_with_timeout "$SPIKE_NATIVE_BUILD_DEVICE_SHELL_TIMEOUT_SECONDS" "$adb_bin" -s "$SPIKE_ANDROID_DEVICE" get-state 2>/dev/null || true)"
   if [[ "$output" != "device" ]]; then
+    return 1
+  fi
+
+  output="$(run_with_timeout "$SPIKE_NATIVE_BUILD_DEVICE_SHELL_TIMEOUT_SECONDS" "$adb_bin" -s "$SPIKE_ANDROID_DEVICE" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+  if [[ "$output" != "1" ]]; then
     return 1
   fi
 
@@ -173,9 +179,11 @@ android_device_shell_is_responsive() {
     return 1
   fi
 
-  output="$(run_with_timeout "$SPIKE_NATIVE_BUILD_DEVICE_SHELL_TIMEOUT_SECONDS" "$adb_bin" -s "$SPIKE_ANDROID_DEVICE" shell pm path "$SPIKE_NATIVE_BUILD_APP_ID" 2>/dev/null | tr -d '\r' || true)"
-  if [[ "$output" != package:* ]]; then
-    return 1
+  if [[ "$require_app_package" == "1" ]]; then
+    output="$(run_with_timeout "$SPIKE_NATIVE_BUILD_DEVICE_SHELL_TIMEOUT_SECONDS" "$adb_bin" -s "$SPIKE_ANDROID_DEVICE" shell pm path "$SPIKE_NATIVE_BUILD_APP_ID" 2>/dev/null | tr -d '\r' || true)"
+    if [[ "$output" != package:* ]]; then
+      return 1
+    fi
   fi
 
   return 0
@@ -184,14 +192,19 @@ android_device_shell_is_responsive() {
 ensure_android_install_target_ready() {
   local adb_bin="$1"
   local log_path="$2"
+  local require_app_package="${3:-0}"
 
-  if android_device_shell_is_responsive "$adb_bin"; then
+  if android_device_shell_is_responsive "$adb_bin" "$require_app_package"; then
     return 0
   fi
 
   {
     echo "[android-native-build-gate] adb shell preflight failed for $SPIKE_ANDROID_DEVICE"
-    echo "[android-native-build-gate] Expected responsive shell + installed package lookup before install/smoke"
+    if [[ "$require_app_package" == "1" ]]; then
+      echo "[android-native-build-gate] Expected responsive shell + installed package lookup before smoke"
+    else
+      echo "[android-native-build-gate] Expected responsive shell before install/build"
+    fi
     echo "[android-native-build-gate] This is classified as infra/appium-emulator-env"
   } >> "$log_path"
 
@@ -329,7 +342,7 @@ run_smoke() {
 
 if [[ "$DECISION" == "rebuild_required" && "$DRY_RUN" == "0" ]]; then
   ADB_BIN="$(resolve_adb_bin)"
-  if ! ensure_android_install_target_ready "$ADB_BIN" "$BUILD_LOG"; then
+  if ! ensure_android_install_target_ready "$ADB_BIN" "$BUILD_LOG" 0; then
     STATUS="build_preflight_failed"
     ERROR_MESSAGE="adb shell became unresponsive on $SPIKE_ANDROID_DEVICE before install; classified as infra/appium-emulator-env"
   else
@@ -340,27 +353,36 @@ if [[ "$DECISION" == "rebuild_required" && "$DRY_RUN" == "0" ]]; then
     if [[ "$BUILD_EXIT_CODE" != "0" ]]; then
       STATUS="build_failed"
       if [[ "$BUILD_EXIT_CODE" == "124" ]]; then
-        ERROR_MESSAGE="build/install timed out after ${SPIKE_NATIVE_BUILD_TIMEOUT_SECONDS}s for $CURRENT_MAIN_SHA"
+        if grep -q "TimeoutException getting properties for device $SPIKE_ANDROID_DEVICE" "$BUILD_LOG" 2>/dev/null; then
+          ERROR_MESSAGE="build/install hit adb property fetch timeout on $SPIKE_ANDROID_DEVICE after ${SPIKE_NATIVE_BUILD_TIMEOUT_SECONDS}s; classified as infra/appium-emulator-env"
+        else
+          ERROR_MESSAGE="build/install timed out after ${SPIKE_NATIVE_BUILD_TIMEOUT_SECONDS}s for $CURRENT_MAIN_SHA"
+        fi
       else
         ERROR_MESSAGE="build/install failed for $CURRENT_MAIN_SHA"
       fi
     else
-      set +e
-      run_smoke
-      SMOKE_EXIT_CODE=$?
-      set -e
-      if [[ "$SMOKE_EXIT_CODE" == "0" ]]; then
-        STATUS="validated"
-        CURRENT_MAIN_VALIDATED="true"
+      if ! ensure_android_install_target_ready "$ADB_BIN" "$SMOKE_LOG" 1; then
+        STATUS="build_preflight_failed"
+        ERROR_MESSAGE="adb shell became unresponsive on $SPIKE_ANDROID_DEVICE after install and before smoke; classified as infra/appium-emulator-env"
       else
-        STATUS="smoke_failed"
-        ERROR_MESSAGE="native smoke failed for $CURRENT_MAIN_SHA"
+        set +e
+        run_smoke
+        SMOKE_EXIT_CODE=$?
+        set -e
+        if [[ "$SMOKE_EXIT_CODE" == "0" ]]; then
+          STATUS="validated"
+          CURRENT_MAIN_VALIDATED="true"
+        else
+          STATUS="smoke_failed"
+          ERROR_MESSAGE="native smoke failed for $CURRENT_MAIN_SHA"
+        fi
       fi
     fi
   fi
 elif [[ "$DECISION" == "rerun_smoke_on_validated_build" && "$DRY_RUN" == "0" ]]; then
   ADB_BIN="$(resolve_adb_bin)"
-  if ! ensure_android_install_target_ready "$ADB_BIN" "$SMOKE_LOG"; then
+  if ! ensure_android_install_target_ready "$ADB_BIN" "$SMOKE_LOG" 1; then
     STATUS="build_preflight_failed"
     ERROR_MESSAGE="adb shell became unresponsive on $SPIKE_ANDROID_DEVICE before smoke rerun; classified as infra/appium-emulator-env"
   else

@@ -16,7 +16,7 @@ def _init_git_repo(repo_root: Path) -> None:
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo_root, check=True, capture_output=True, text=True)
 
 
-def _write_fake_adb(adb_path: Path, *, shell_hangs: bool) -> None:
+def _write_fake_adb(adb_path: Path, *, shell_hangs: bool, package_installed: bool = True) -> None:
     adb_path.parent.mkdir(parents=True, exist_ok=True)
     adb_path.write_text(
         "#!/usr/bin/env bash\n"
@@ -26,11 +26,14 @@ def _write_fake_adb(adb_path: Path, *, shell_hangs: bool) -> None:
         "  echo device\n"
         "  exit 0\n"
         "fi\n"
+        "if [[ ${#args[@]} -ge 5 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"shell\" && \"${args[3]}\" == \"getprop\" && \"${args[4]}\" == \"sys.boot_completed\" ]]; then\n"
+        + ("  python3 -c 'import time; time.sleep(2)'\n  exit 0\n" if shell_hangs else "  echo 1\n  exit 0\n")
+        + "fi\n"
         "if [[ ${#args[@]} -ge 5 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"shell\" && \"${args[3]}\" == \"getprop\" ]]; then\n"
         + ("  python3 -c 'import time; time.sleep(2)'\n  exit 0\n" if shell_hangs else "  echo 35\n  exit 0\n")
         + "fi\n"
         "if [[ ${#args[@]} -ge 6 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"shell\" && \"${args[3]}\" == \"pm\" && \"${args[4]}\" == \"path\" ]]; then\n"
-        + ("  python3 -c 'import time; time.sleep(2)'\n  exit 0\n" if shell_hangs else "  echo package:/data/app/com.spike.beachvolleyball/base.apk\n  exit 0\n")
+        + ("  python3 -c 'import time; time.sleep(2)'\n  exit 0\n" if shell_hangs else ("  echo package:/data/app/com.spike.beachvolleyball/base.apk\n  exit 0\n" if package_installed else "  exit 0\n"))
         + "fi\n"
         "exit 0\n",
         encoding="utf-8",
@@ -125,3 +128,32 @@ def test_gate_reports_build_timeout_instead_of_hanging(tmp_path: Path) -> None:
     latest_report = json.loads((state_root / "latest-report.json").read_text(encoding="utf-8"))
     assert latest_report["status"] == "build_failed"
     assert "timed out" in latest_report["error"]
+
+
+def test_gate_allows_fresh_install_when_app_is_not_installed_yet(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    android_root = repo_root / "frontend" / "android"
+    state_root = tmp_path / "state"
+    sdk_root = tmp_path / "android-sdk"
+    smoke_runner = tmp_path / "fake-smoke.sh"
+
+    repo_root.mkdir(parents=True)
+    _init_git_repo(repo_root)
+    _write_fake_gradlew(android_root / "gradlew", hangs=False)
+    _write_fake_smoke_runner(smoke_runner)
+    _write_fake_adb(sdk_root / "platform-tools" / "adb", shell_hangs=False, package_installed=False)
+
+    env = _base_env(tmp_path, repo_root, android_root, state_root, smoke_runner)
+    env["SPIKE_NATIVE_BUILD_ANDROID_SDK_ROOT"] = str(sdk_root)
+    env["SPIKE_NATIVE_BUILD_COMMAND"] = "./gradlew"
+
+    completed = subprocess.run([str(SCRIPT_PATH)], env=env, capture_output=True, text=True)
+
+    assert completed.returncode == 2
+    latest_report = json.loads((state_root / "latest-report.json").read_text(encoding="utf-8"))
+    assert latest_report["status"] == "build_preflight_failed"
+    assert "after install and before smoke" in latest_report["error"]
+    build_log = Path(latest_report["artifacts"]["build_log"])
+    build_log_text = build_log.read_text(encoding="utf-8")
+    assert "gradle ok" in build_log_text
+    assert "adb shell preflight failed" not in build_log_text
