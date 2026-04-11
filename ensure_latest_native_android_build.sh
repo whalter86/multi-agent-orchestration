@@ -22,6 +22,8 @@ SPIKE_ANDROID_DEVICE="${SPIKE_ANDROID_DEVICE:-emulator-5554}"
 SPIKE_NATIVE_BUILD_APP_ID="${SPIKE_NATIVE_BUILD_APP_ID:-com.spike.beachvolleyball}"
 SPIKE_NATIVE_BUILD_TIMEOUT_SECONDS="${SPIKE_NATIVE_BUILD_TIMEOUT_SECONDS:-240}"
 SPIKE_NATIVE_BUILD_DEVICE_SHELL_TIMEOUT_SECONDS="${SPIKE_NATIVE_BUILD_DEVICE_SHELL_TIMEOUT_SECONDS:-15}"
+SPIKE_NATIVE_BUILD_RECOVERY_MAX_ATTEMPTS="${SPIKE_NATIVE_BUILD_RECOVERY_MAX_ATTEMPTS:-1}"
+SPIKE_ANDROID_AVD_NAME="${SPIKE_ANDROID_AVD_NAME:-}"
 DRY_RUN=0
 
 usage() {
@@ -153,6 +155,38 @@ resolve_adb_bin() {
   fi
 }
 
+resolve_emulator_bin() {
+  local sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$DEFAULT_ANDROID_SDK_ROOT}}"
+  if [[ -n "$sdk_root" && -x "$sdk_root/emulator/emulator" ]]; then
+    echo "$sdk_root/emulator/emulator"
+  else
+    command -v emulator
+  fi
+}
+
+resolve_android_avd_name() {
+  if [[ -n "$SPIKE_ANDROID_AVD_NAME" ]]; then
+    echo "$SPIKE_ANDROID_AVD_NAME"
+    return 0
+  fi
+
+  if [[ "$SPIKE_ANDROID_DEVICE" != emulator-* ]]; then
+    return 1
+  fi
+
+  local emulator_bin
+  emulator_bin="$(resolve_emulator_bin 2>/dev/null || true)"
+  [[ -n "$emulator_bin" ]] || return 1
+
+  mapfile -t avds < <("$emulator_bin" -list-avds 2>/dev/null)
+  if [[ ${#avds[@]} -eq 1 && -n "${avds[0]}" ]]; then
+    echo "${avds[0]}"
+    return 0
+  fi
+
+  return 1
+}
+
 run_with_timeout() {
   local seconds="$1"
   shift
@@ -193,10 +227,24 @@ ensure_android_install_target_ready() {
   local adb_bin="$1"
   local log_path="$2"
   local require_app_package="${3:-0}"
+  local attempt=0
+  local recovery_log="${RUN_DIR:-$STATE_DIR}/emulator-recovery.log"
 
-  if android_device_shell_is_responsive "$adb_bin" "$require_app_package"; then
-    return 0
-  fi
+  while true; do
+    if android_device_shell_is_responsive "$adb_bin" "$require_app_package"; then
+      return 0
+    fi
+
+    if (( attempt >= SPIKE_NATIVE_BUILD_RECOVERY_MAX_ATTEMPTS )); then
+      break
+    fi
+
+    if ! recover_android_emulator "$adb_bin" "$require_app_package" "$recovery_log"; then
+      break
+    fi
+
+    attempt=$((attempt + 1))
+  done
 
   {
     echo "[android-native-build-gate] adb shell preflight failed for $SPIKE_ANDROID_DEVICE"
@@ -208,6 +256,66 @@ ensure_android_install_target_ready() {
     echo "[android-native-build-gate] This is classified as infra/appium-emulator-env"
   } >> "$log_path"
 
+  return 1
+}
+
+recover_android_emulator() {
+  local adb_bin="$1"
+  local require_app_package="${2:-0}"
+  local log_path="$3"
+  local avd_name=""
+  local emulator_bin=""
+  local waited=0
+
+  avd_name="$(resolve_android_avd_name 2>/dev/null || true)"
+  emulator_bin="$(resolve_emulator_bin 2>/dev/null || true)"
+  if [[ -z "$avd_name" || -z "$emulator_bin" ]]; then
+    {
+      echo "[android-native-build-gate] adb shell recovery unavailable for $SPIKE_ANDROID_DEVICE"
+      echo "[android-native-build-gate] Missing emulator binary or unique AVD mapping"
+    } >> "$log_path"
+    return 1
+  fi
+
+  {
+    echo "[android-native-build-gate] Attempting emulator recovery for $SPIKE_ANDROID_DEVICE via AVD $avd_name"
+    echo "[android-native-build-gate] Killing stale emulator session"
+  } >> "$log_path"
+
+  run_with_timeout 10 "$adb_bin" -s "$SPIKE_ANDROID_DEVICE" emu kill >> "$log_path" 2>&1 || true
+  pkill -TERM -f "qemu-system.*-avd $avd_name" >/dev/null 2>&1 || true
+  pkill -TERM -f "emulator.*(@$avd_name|-avd $avd_name)" >/dev/null 2>&1 || true
+
+  local shutdown_waited=0
+  while pgrep -f "qemu-system.*-avd $avd_name|emulator.*(@$avd_name|-avd $avd_name)" >/dev/null 2>&1; do
+    if (( shutdown_waited >= 30 )); then
+      echo "[android-native-build-gate] Emulator process did not exit cleanly for $avd_name, forcing kill" >> "$log_path"
+      pkill -KILL -f "qemu-system.*-avd $avd_name" >/dev/null 2>&1 || true
+      pkill -KILL -f "emulator.*(@$avd_name|-avd $avd_name)" >/dev/null 2>&1 || true
+      sleep 2
+      break
+    fi
+    sleep 2
+    shutdown_waited=$((shutdown_waited + 2))
+  done
+
+  {
+    echo "[android-native-build-gate] Restarting emulator $avd_name"
+    nohup "$emulator_bin" -avd "$avd_name" -no-window -no-audio -gpu swiftshader_indirect -no-boot-anim >> "$log_path" 2>&1 &
+  } >> "$log_path" 2>&1
+
+  run_with_timeout 15 "$adb_bin" wait-for-device >> "$log_path" 2>&1 || true
+
+  while (( waited < 120 )); do
+    if android_device_shell_is_responsive "$adb_bin" "$require_app_package"; then
+      echo "[android-native-build-gate] Emulator recovery succeeded for $SPIKE_ANDROID_DEVICE" >> "$log_path"
+      return 0
+    fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+
+  echo "[android-native-build-gate] Emulator recovery timed out for $SPIKE_ANDROID_DEVICE" >> "$log_path"
   return 1
 }
 

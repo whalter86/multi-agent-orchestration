@@ -16,29 +16,73 @@ def _init_git_repo(repo_root: Path) -> None:
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo_root, check=True, capture_output=True, text=True)
 
 
-def _write_fake_adb(adb_path: Path, *, shell_hangs: bool, package_installed: bool = True) -> None:
+def _write_fake_adb(
+    adb_path: Path,
+    *,
+    shell_hangs: bool,
+    package_installed: bool = True,
+    recovery_marker: Path | None = None,
+) -> None:
     adb_path.parent.mkdir(parents=True, exist_ok=True)
+    if recovery_marker is not None:
+        recovery_logic = f"[[ -f {str(recovery_marker)!r} ]] && shell_hangs=0 || shell_hangs=1\n"
+        emu_kill_logic = f"  rm -f {str(recovery_marker)!r}\n"
+    else:
+        recovery_logic = f"shell_hangs={1 if shell_hangs else 0}\n"
+        emu_kill_logic = ""
+
+    package_response = "  echo package:/data/app/com.spike.beachvolleyball/base.apk\n  exit 0\n" if package_installed else "  exit 0\n"
+
     adb_path.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        "args=(\"$@\")\n"
-        "if [[ ${#args[@]} -ge 3 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"get-state\" ]]; then\n"
-        "  echo device\n"
-        "  exit 0\n"
-        "fi\n"
-        "if [[ ${#args[@]} -ge 5 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"shell\" && \"${args[3]}\" == \"getprop\" && \"${args[4]}\" == \"sys.boot_completed\" ]]; then\n"
-        + ("  python3 -c 'import time; time.sleep(2)'\n  exit 0\n" if shell_hangs else "  echo 1\n  exit 0\n")
+        + recovery_logic
+        + "args=(\"$@\")\n"
+        + "if [[ ${#args[@]} -ge 4 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"emu\" && \"${args[3]}\" == \"kill\" ]]; then\n"
+        + emu_kill_logic
+        + "  exit 0\n"
         + "fi\n"
-        "if [[ ${#args[@]} -ge 5 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"shell\" && \"${args[3]}\" == \"getprop\" ]]; then\n"
-        + ("  python3 -c 'import time; time.sleep(2)'\n  exit 0\n" if shell_hangs else "  echo 35\n  exit 0\n")
+        + "if [[ ${#args[@]} -ge 3 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"get-state\" ]]; then\n"
+        + "  echo device\n"
+        + "  exit 0\n"
         + "fi\n"
-        "if [[ ${#args[@]} -ge 6 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"shell\" && \"${args[3]}\" == \"pm\" && \"${args[4]}\" == \"path\" ]]; then\n"
-        + ("  python3 -c 'import time; time.sleep(2)'\n  exit 0\n" if shell_hangs else ("  echo package:/data/app/com.spike.beachvolleyball/base.apk\n  exit 0\n" if package_installed else "  exit 0\n"))
+        + "if [[ ${#args[@]} -ge 5 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"shell\" && \"${args[3]}\" == \"getprop\" && \"${args[4]}\" == \"sys.boot_completed\" ]]; then\n"
+        + "  if [[ \"$shell_hangs\" == \"1\" ]]; then python3 -c 'import time; time.sleep(2)'; exit 0; fi\n"
+        + "  echo 1\n"
+        + "  exit 0\n"
         + "fi\n"
-        "exit 0\n",
+        + "if [[ ${#args[@]} -ge 5 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"shell\" && \"${args[3]}\" == \"getprop\" ]]; then\n"
+        + "  if [[ \"$shell_hangs\" == \"1\" ]]; then python3 -c 'import time; time.sleep(2)'; exit 0; fi\n"
+        + "  echo 35\n"
+        + "  exit 0\n"
+        + "fi\n"
+        + "if [[ ${#args[@]} -ge 6 && \"${args[0]}\" == \"-s\" && \"${args[2]}\" == \"shell\" && \"${args[3]}\" == \"pm\" && \"${args[4]}\" == \"path\" ]]; then\n"
+        + "  if [[ \"$shell_hangs\" == \"1\" ]]; then python3 -c 'import time; time.sleep(2)'; exit 0; fi\n"
+        + package_response
+        + "fi\n"
+        + "if [[ ${#args[@]} -ge 1 && \"${args[0]}\" == \"wait-for-device\" ]]; then\n"
+        + "  exit 0\n"
+        + "fi\n"
+        + "exit 0\n",
         encoding="utf-8",
     )
     adb_path.chmod(0o755)
+
+
+def _write_fake_emulator(path: Path, *, recovery_marker: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "if [[ ${1:-} == '-list-avds' ]]; then\n"
+        "  echo spike-android-35\n"
+        "  exit 0\n"
+        "fi\n"
+        f"touch {str(recovery_marker)!r}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
 
 
 def _write_fake_gradlew(path: Path, *, hangs: bool) -> None:
@@ -94,6 +138,7 @@ def test_gate_fails_fast_when_adb_shell_is_unresponsive(tmp_path: Path) -> None:
 
     env = _base_env(tmp_path, repo_root, android_root, state_root, smoke_runner)
     env["SPIKE_NATIVE_BUILD_ANDROID_SDK_ROOT"] = str(sdk_root)
+    env["SPIKE_NATIVE_BUILD_RECOVERY_MAX_ATTEMPTS"] = "0"
 
     completed = subprocess.run([str(SCRIPT_PATH)], env=env, capture_output=True, text=True)
 
@@ -103,6 +148,39 @@ def test_gate_fails_fast_when_adb_shell_is_unresponsive(tmp_path: Path) -> None:
     assert "adb shell became unresponsive" in latest_report["error"]
     build_log = Path(latest_report["artifacts"]["build_log"])
     assert "adb shell preflight failed" in build_log.read_text(encoding="utf-8")
+
+
+def test_gate_recovers_by_restarting_emulator_before_install(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    android_root = repo_root / "frontend" / "android"
+    state_root = tmp_path / "state"
+    sdk_root = tmp_path / "android-sdk"
+    smoke_runner = tmp_path / "fake-smoke.sh"
+    recovery_marker = tmp_path / "emulator-recovered"
+
+    repo_root.mkdir(parents=True)
+    _init_git_repo(repo_root)
+    _write_fake_gradlew(android_root / "gradlew", hangs=False)
+    _write_fake_smoke_runner(smoke_runner)
+    _write_fake_adb(
+        sdk_root / "platform-tools" / "adb",
+        shell_hangs=True,
+        recovery_marker=recovery_marker,
+    )
+    _write_fake_emulator(sdk_root / "emulator" / "emulator", recovery_marker=recovery_marker)
+
+    env = _base_env(tmp_path, repo_root, android_root, state_root, smoke_runner)
+    env["SPIKE_NATIVE_BUILD_ANDROID_SDK_ROOT"] = str(sdk_root)
+    env["SPIKE_NATIVE_BUILD_COMMAND"] = "./gradlew"
+    env["SPIKE_NATIVE_BUILD_RECOVERY_MAX_ATTEMPTS"] = "1"
+
+    completed = subprocess.run([str(SCRIPT_PATH)], env=env, capture_output=True, text=True)
+
+    assert completed.returncode == 0
+    latest_report = json.loads((state_root / "latest-report.json").read_text(encoding="utf-8"))
+    assert latest_report["status"] == "validated"
+    recovery_log = state_root / "reports" / latest_report["run_id"] / "emulator-recovery.log"
+    assert "Emulator recovery succeeded" in recovery_log.read_text(encoding="utf-8")
 
 
 def test_gate_reports_build_timeout_instead_of_hanging(tmp_path: Path) -> None:
