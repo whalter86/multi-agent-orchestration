@@ -176,12 +176,21 @@ resolve_android_avd_name() {
 
   local emulator_bin
   emulator_bin="$(resolve_emulator_bin 2>/dev/null || true)"
-  [[ -n "$emulator_bin" ]] || return 1
+  if [[ -n "$emulator_bin" ]]; then
+    mapfile -t avds < <("$emulator_bin" -list-avds 2>/dev/null)
+    if [[ ${#avds[@]} -eq 1 && -n "${avds[0]}" ]]; then
+      echo "${avds[0]}"
+      return 0
+    fi
+  fi
 
-  mapfile -t avds < <("$emulator_bin" -list-avds 2>/dev/null)
-  if [[ ${#avds[@]} -eq 1 && -n "${avds[0]}" ]]; then
-    echo "${avds[0]}"
-    return 0
+  local avd_home="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+  if [[ -d "$avd_home" ]]; then
+    mapfile -t avds < <(find "$avd_home" -maxdepth 1 -mindepth 1 -type d -name '*.avd' -printf '%f\n' 2>/dev/null | sed 's/\.avd$//' | sort -u)
+    if [[ ${#avds[@]} -eq 1 && -n "${avds[0]}" ]]; then
+      echo "${avds[0]}"
+      return 0
+    fi
   fi
 
   return 1
@@ -259,6 +268,25 @@ ensure_android_install_target_ready() {
   return 1
 }
 
+ensure_android_avd_registration() {
+  local avd_name="$1"
+  local avd_home="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+  local avd_dir="$avd_home/${avd_name}.avd"
+  local avd_ini="$avd_home/${avd_name}.ini"
+
+  [[ -d "$avd_dir" ]] || return 1
+  [[ -f "$avd_ini" ]] && return 0
+
+  mkdir -p "$avd_home"
+  {
+    echo "avd.ini.encoding=UTF-8"
+    echo "path=$avd_dir"
+    echo "path.rel=avd/${avd_name}.avd"
+  } > "$avd_ini"
+
+  return 0
+}
+
 recover_android_emulator() {
   local adb_bin="$1"
   local require_app_package="${2:-0}"
@@ -277,14 +305,34 @@ recover_android_emulator() {
     return 1
   fi
 
+  if ! ensure_android_avd_registration "$avd_name"; then
+    {
+      echo "[android-native-build-gate] adb shell recovery unavailable for $SPIKE_ANDROID_DEVICE"
+      echo "[android-native-build-gate] Missing registered AVD metadata for $avd_name"
+    } >> "$log_path"
+    return 1
+  fi
+
   {
     echo "[android-native-build-gate] Attempting emulator recovery for $SPIKE_ANDROID_DEVICE via AVD $avd_name"
     echo "[android-native-build-gate] Killing stale emulator session"
   } >> "$log_path"
 
+  mapfile -t emulator_serials < <("$adb_bin" devices 2>/dev/null | awk '/^emulator-[0-9]+[[:space:]]/ {print $1}')
+  for serial in "${emulator_serials[@]:-}"; do
+    [[ -n "$serial" ]] || continue
+    echo "[android-native-build-gate] Requesting adb emu kill for $serial" >> "$log_path"
+    run_with_timeout 10 "$adb_bin" -s "$serial" emu kill >> "$log_path" 2>&1 || true
+  done
+
   run_with_timeout 10 "$adb_bin" -s "$SPIKE_ANDROID_DEVICE" emu kill >> "$log_path" 2>&1 || true
   pkill -TERM -f "qemu-system.*-avd $avd_name" >/dev/null 2>&1 || true
   pkill -TERM -f "emulator.*(@$avd_name|-avd $avd_name)" >/dev/null 2>&1 || true
+
+  local avd_dir="${ANDROID_AVD_HOME:-$HOME/.android/avd}/${avd_name}.avd"
+  if [[ -d "$avd_dir" ]]; then
+    find "$avd_dir" -maxdepth 2 \( -name '*.lock' -o -name 'multiinstance.lock' -o -name 'hardware-qemu.ini.lock' \) -print -delete >> "$log_path" 2>&1 || true
+  fi
 
   local shutdown_waited=0
   while pgrep -f "qemu-system.*-avd $avd_name|emulator.*(@$avd_name|-avd $avd_name)" >/dev/null 2>&1; do
@@ -299,9 +347,13 @@ recover_android_emulator() {
     shutdown_waited=$((shutdown_waited + 2))
   done
 
+  echo "[android-native-build-gate] Restarting adb server to clear stale emulator transports" >> "$log_path"
+  "$adb_bin" kill-server >> "$log_path" 2>&1 || true
+  "$adb_bin" start-server >> "$log_path" 2>&1 || true
+
   {
     echo "[android-native-build-gate] Restarting emulator $avd_name"
-    nohup "$emulator_bin" -avd "$avd_name" -no-window -no-audio -gpu swiftshader_indirect -no-boot-anim >> "$log_path" 2>&1 &
+    nohup "$emulator_bin" -avd "$avd_name" -port 5554 -no-window -no-audio -gpu swiftshader_indirect -no-boot-anim -no-snapshot-load -no-snapshot-save >> "$log_path" 2>&1 &
   } >> "$log_path" 2>&1
 
   run_with_timeout 15 "$adb_bin" wait-for-device >> "$log_path" 2>&1 || true
@@ -311,6 +363,9 @@ recover_android_emulator() {
       echo "[android-native-build-gate] Emulator recovery succeeded for $SPIKE_ANDROID_DEVICE" >> "$log_path"
       return 0
     fi
+    echo "[android-native-build-gate] Emulator still not responsive, attempting adb reconnect on $SPIKE_ANDROID_DEVICE" >> "$log_path"
+    run_with_timeout 10 "$adb_bin" reconnect offline >> "$log_path" 2>&1 || true
+    run_with_timeout 10 "$adb_bin" reconnect device >> "$log_path" 2>&1 || true
     sleep 5
     waited=$((waited + 5))
   done

@@ -69,17 +69,18 @@ def _write_fake_adb(
     adb_path.chmod(0o755)
 
 
-def _write_fake_emulator(path: Path, *, recovery_marker: Path) -> None:
+def _write_fake_emulator(path: Path, *, recovery_marker: Path, list_avd_name: str = "spike-android-35") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    list_avds = "" if list_avd_name == "" else f"  echo {list_avd_name}\n"
     path.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         "if [[ ${1:-} == '-list-avds' ]]; then\n"
-        "  echo spike-android-35\n"
-        "  exit 0\n"
-        "fi\n"
-        f"touch {str(recovery_marker)!r}\n"
-        "exit 0\n",
+        + list_avds
+        + "  exit 0\n"
+        + "fi\n"
+        + f"touch {str(recovery_marker)!r}\n"
+        + "exit 0\n",
         encoding="utf-8",
     )
     path.chmod(0o755)
@@ -179,6 +180,48 @@ def test_gate_recovers_by_restarting_emulator_before_install(tmp_path: Path) -> 
     assert completed.returncode == 0
     latest_report = json.loads((state_root / "latest-report.json").read_text(encoding="utf-8"))
     assert latest_report["status"] == "validated"
+    recovery_log = state_root / "reports" / latest_report["run_id"] / "emulator-recovery.log"
+    assert "Emulator recovery succeeded" in recovery_log.read_text(encoding="utf-8")
+
+
+def test_gate_recovers_with_avd_directory_fallback_when_emulator_list_is_empty(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    android_root = repo_root / "frontend" / "android"
+    state_root = tmp_path / "state"
+    sdk_root = tmp_path / "android-sdk"
+    smoke_runner = tmp_path / "fake-smoke.sh"
+    recovery_marker = tmp_path / "emulator-recovered"
+    avd_home = tmp_path / ".android" / "avd"
+    avd_dir = avd_home / "spike-android-35.avd"
+    avd_ini = avd_home / "spike-android-35.ini"
+
+    repo_root.mkdir(parents=True)
+    _init_git_repo(repo_root)
+    _write_fake_gradlew(android_root / "gradlew", hangs=False)
+    _write_fake_smoke_runner(smoke_runner)
+    _write_fake_adb(
+        sdk_root / "platform-tools" / "adb",
+        shell_hangs=True,
+        recovery_marker=recovery_marker,
+    )
+    _write_fake_emulator(sdk_root / "emulator" / "emulator", recovery_marker=recovery_marker, list_avd_name="")
+    avd_dir.mkdir(parents=True, exist_ok=True)
+    (avd_dir / "hardware-qemu.ini.lock").write_text("stale", encoding="utf-8")
+
+    env = _base_env(tmp_path, repo_root, android_root, state_root, smoke_runner)
+    env["SPIKE_NATIVE_BUILD_ANDROID_SDK_ROOT"] = str(sdk_root)
+    env["SPIKE_NATIVE_BUILD_COMMAND"] = "./gradlew"
+    env["SPIKE_NATIVE_BUILD_RECOVERY_MAX_ATTEMPTS"] = "1"
+    env["HOME"] = str(tmp_path)
+
+    completed = subprocess.run([str(SCRIPT_PATH)], env=env, capture_output=True, text=True)
+
+    assert completed.returncode == 0
+    latest_report = json.loads((state_root / "latest-report.json").read_text(encoding="utf-8"))
+    assert latest_report["status"] == "validated"
+    assert avd_ini.exists()
+    assert "path=" in avd_ini.read_text(encoding="utf-8")
+    assert not (avd_dir / "hardware-qemu.ini.lock").exists()
     recovery_log = state_root / "reports" / latest_report["run_id"] / "emulator-recovery.log"
     assert "Emulator recovery succeeded" in recovery_log.read_text(encoding="utf-8")
 
